@@ -15,7 +15,6 @@ import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
 import io.github.senyo1547.mg4lyrics.LyricTimeline.Line;
-import java.util.ArrayList;
 import java.util.List;
 
 /** Create one instance per listening period. Close it when the host stops. */
@@ -33,11 +32,18 @@ public final class MediaCenterLyrics implements AutoCloseable {
         public final String kind, title, artist;
         public final LyricTimeline timeline;
         private final long position, at;
+        private final LyricTimeline.Frame live;
 
         private State(Track song, LyricTimeline lines, long ms, long timestamp) {
+            this(song, lines, ms, timestamp, LyricTimeline.Frame.EMPTY);
+        }
+
+        private State(Track song, LyricTimeline lines, long ms, long timestamp,
+                      LyricTimeline.Frame live) {
+            this.live = live;
             kind = song == null ? "" : song.kind;
-            title = song == null ? "" : song.title;
-            artist = song == null ? "" : song.artist;
+            title = song == null ? "" : live.text.isEmpty() ? song.title : song.artist;
+            artist = song == null || !live.text.isEmpty() ? "" : song.artist;
             timeline = lines;
             position = ms;
             at = timestamp;
@@ -45,7 +51,7 @@ public final class MediaCenterLyrics implements AutoCloseable {
 
         /** Supply -1 if the host has no alternate position. */
         public LyricTimeline.Frame frame(boolean playing, long fallbackMs) {
-            if (timeline == null) return LyricTimeline.Frame.EMPTY;
+            if (!live.text.isEmpty() || timeline == null) return live;
             long elapsed = SystemClock.uptimeMillis() - at;
             long ms = position;
             if (position >= 0 && playing && elapsed >= 0 && elapsed < 4000) ms += elapsed;
@@ -63,6 +69,7 @@ public final class MediaCenterLyrics implements AutoCloseable {
     private boolean bound;
     private IBinder remote;
     private Track track;
+    private final BluetoothLyrics bluetooth = new BluetoothLyrics();
     private Binder pending;
 
     public MediaCenterLyrics(Context context) {
@@ -105,6 +112,7 @@ public final class MediaCenterLyrics implements AutoCloseable {
 
     private void disconnect() {
         worker.removeCallbacks(poll);
+        bluetooth.reset();
         remote = null;
         track = null;
         pending = null;
@@ -153,7 +161,7 @@ public final class MediaCenterLyrics implements AutoCloseable {
             int ms = data.readInt();
             long now = SystemClock.uptimeMillis();
             if (ms >= 0 && !closed) worker.post(() -> {
-                if (track != null) snapshot = new State(track, snapshot.timeline, ms, now);
+                if (track != null) snapshot = new State(track, snapshot.timeline, ms, now, snapshot.live);
             });
             return true;
         }
@@ -170,7 +178,38 @@ public final class MediaCenterLyrics implements AutoCloseable {
                 boolean present = reply.readInt() != 0;
                 int start = reply.dataPosition();
                 Track next = present ? Track.parse(reply) : null;
-                if (next != null && next.sameAs(track)) return;
+                boolean same = next != null && next.sameAs(track);
+                if (next != null && next.kind.startsWith("bt_")) {
+                    if (track == null || !track.kind.equals(next.kind)) bluetooth.reset();
+                    boolean sameLabel = track != null && track.kind.equals(next.kind)
+                            && track.artist.equals(next.artist);
+                    State old = sameLabel ? snapshot : EMPTY;
+                    LyricTimeline.Frame live = bluetooth.update(next.title, next.artist, -1,
+                            old.position, SystemClock.uptimeMillis());
+                    if (!same) {
+                        pending = null;
+                        track = next;
+                        snapshot = new State(next, null, old.position, old.at, live);
+                        // Keep the Plus fallback for ordinary BT metadata only.
+                        if (live.text.isEmpty()) request(reply, start, next);
+                    } else if (snapshot.live != live) {
+                        snapshot = new State(track, old.timeline, old.position, old.at, live);
+                    }
+                    return;
+                }
+                bluetooth.reset();
+                if (next != null && next.embedded != null && !next.embedded.lines.isEmpty()) {
+                    if (same && track.embedded != null
+                            && track.embedded.lines.size() == next.embedded.lines.size()) return;
+                    State old = same ? snapshot : EMPTY;
+                    pending = null;
+                    track = next;
+                    LyricTimeline usb = new LyricTimeline(next.embedded.lines, next.title, next.artist);
+                    snapshot = new State(next, usb, old.position, old.at);
+                    if (usb.size() == 0) request(reply, start, next);
+                    return;
+                }
+                if (same) return;
                 pending = null;
                 track = next;
                 snapshot = next == null ? EMPTY : new State(next, null, -1, 0);
@@ -183,7 +222,8 @@ public final class MediaCenterLyrics implements AutoCloseable {
             } finally {
                 req.recycle();
                 reply.recycle();
-                if (!closed && remote != null) worker.postDelayed(this, 2000);
+                if (!closed && remote != null) worker.postDelayed(this, track != null && track.kind.startsWith("bt_")
+                        ? (snapshot.live.text.isEmpty() ? 1000 : 200) : 2000);
             }
         }
     };
@@ -212,63 +252,28 @@ public final class MediaCenterLyrics implements AutoCloseable {
             if (code != 1) return super.onTransact(code, data, reply, flags);
             if (closed) return true;
             int base = data.dataPosition();
+            boolean kuwo;
             try {
                 data.enforceInterface(CB_LRC_KUWO);
-                data.readLong();
-            } catch (RuntimeException otherInterface) {
+                kuwo = true;
+            } catch (SecurityException otherInterface) {
                 data.setDataPosition(base);
                 data.enforceInterface(CB_LRC_QQ);
-                data.readInt();
+                kuwo = false;
             }
-            LyricTimeline result = new LyricTimeline(readLines(data), song.title, song.artist);
+            List<Line> lines;
+            try {
+                lines = NativeLyrics.callback(data.marshall(), data.dataPosition(), kuwo);
+            } catch (RuntimeException invalidParcel) {
+                return true;
+            }
+            if (lines.isEmpty()) return true;
+            LyricTimeline result = new LyricTimeline(lines, song.title, song.artist);
             worker.post(() -> {
                 if (!closed && pending == this && track == song)
-                    snapshot = new State(song, result, snapshot.position, snapshot.at);
+                    snapshot = new State(song, result, snapshot.position, snapshot.at, snapshot.live);
             });
             return true;
         }
     }
-
-    /** 歌词列表：不猜头部长度，按候选偏移试解析，取第一个合理的。 */
-    private List<Line> readLines(Parcel p) {
-        int base = p.dataPosition();
-        int[] offsets = {0, -4, 4, -8, 8, -12, 12, -16, 16};
-        for (int off : offsets) {
-            int at = base + off;
-            if (at < 0 || at + 8 > p.dataSize()) continue;
-            p.setDataPosition(at);
-            List<Line> l = tryList(p);
-            if (l != null && l.size() >= 3) {
-                return l;
-            }
-        }
-        p.setDataPosition(base);
-        return new ArrayList<>();
-    }
-
-    private static List<Line> tryList(Parcel p) {
-        try {
-            int count = p.readInt();
-            if (count <= 0 || count > 5000) return null;
-            ArrayList<Line> out = new ArrayList<>();
-            for (int i = 0; i < count; i++) {
-                if (p.dataPosition() + 4 > p.dataSize()) return null;
-                int flag = p.readInt();
-                if (flag == 0) { out.add(new Line("", 0)); continue; }
-                String text = p.readString();
-                long t = p.readLong();
-                out.add(new Line(text == null ? "" : text, t));
-            }
-            long prev = -1;
-            int mono = 0;
-            for (Line l : out) {
-                if (l.time >= prev) { mono++; prev = l.time; }
-            }
-            if (mono < out.size() * 8 / 10) return null;
-            return out;
-        } catch (RuntimeException t) {
-            return null;
-        }
-    }
-
 }

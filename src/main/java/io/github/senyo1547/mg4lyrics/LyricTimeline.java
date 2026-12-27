@@ -18,10 +18,16 @@ public final class LyricTimeline {
 
     public static final class Frame {
         public static final Frame EMPTY = new Frame("", 0f);
-        public final String text;
+        public final String previous, text, next;
         public final float fraction;
 
         Frame(String text, float fraction) {
+            this("", text, "", fraction);
+        }
+
+        Frame(String previous, String text, String next, float fraction) {
+            this.previous = previous;
+            this.next = next;
             this.text = text;
             this.fraction = Math.max(0f, Math.min(1f, fraction));
         }
@@ -69,6 +75,8 @@ public final class LyricTimeline {
         if (lo == 0) return Frame.EMPTY;
         Line current = lines.get(lo - 1);
         long duration = lo < lines.size() ? lines.get(lo).time - current.time : 4000L;
-        return new Frame(current.text, (positionMs - current.time) / (float) duration);
+        String before = lo > 1 ? lines.get(lo - 2).text : "";
+        String after = lo < lines.size() ? lines.get(lo).text : "";
+        return new Frame(before, current.text, after, (positionMs - current.time) / (float) duration);
     }
 }

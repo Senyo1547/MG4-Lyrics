@@ -6,8 +6,14 @@ import android.os.Parcel;
 
 final class Track {
     final String kind, title, artist;
+    final NativeLyrics embedded;
 
     private Track(String kind, String title, String artist) {
+        this(kind, title, artist, null);
+    }
+
+    private Track(String kind, String title, String artist, NativeLyrics embedded) {
+        this.embedded = embedded;
         this.kind = kind;
         this.title = title;
         this.artist = artist;
@@ -15,12 +21,27 @@ final class Track {
 
     boolean sameAs(Track other) {
         return other != null && kind.equals(other.kind)
-                && title.equals(other.title) && artist.equals(other.artist);
+                && title.equals(other.title) && artist.equals(other.artist)
+                && identity().equals(other.identity());
+    }
+
+    private String identity() {
+        return embedded == null ? "" : embedded.identity;
     }
 
     static Track parse(Parcel r) {
+        int start = r.dataPosition();
         String kind = r.readString();
         if (kind == null || kind.toLowerCase(java.util.Locale.ROOT).contains("radio")) return null;
+        if (kind.equals("usb_music") || kind.startsWith("bt_")) {
+            try {
+                NativeLyrics item = NativeLyrics.item(r.marshall(), start);
+                if (item != null && !isPlaceholder(item.title))
+                    return new Track(kind, item.title, item.artist, item);
+            } catch (RuntimeException unavailable) {
+                // Some builds embed binder objects that prevent marshalling. Use the legacy reader.
+            }
+        }
         java.util.List<String> strs = new java.util.ArrayList<>();
         for (int guard = 0; r.dataAvail() >= 4 && guard < 200; guard++) {
             int before = r.dataPosition();

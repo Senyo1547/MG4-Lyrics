@@ -12,6 +12,8 @@ import java.util.List;
 /** Host owns access to active sessions. Call update once per second on the UI thread. */
 public final class SessionLyrics {
     private final DiPlayLyrics decoder = new DiPlayLyrics();
+    private final BluetoothLyrics bluetooth = new BluetoothLyrics();
+    private LyricTimeline.Frame live = LyricTimeline.Frame.EMPTY;
     private MediaSession.Token token;
     private long pausedAt = -1, pausedTotal;
     private String source = "";
@@ -57,6 +59,8 @@ public final class SessionLyrics {
         MediaMetadata m = controller == null ? null : controller.getMetadata();
         if (m == null || !controller.getSessionToken().equals(token)) {
             decoder.reset();
+            bluetooth.reset();
+            live = LyricTimeline.Frame.EMPTY;
             pausedAt = -1;
             pausedTotal = 0;
             token = null;
@@ -66,7 +70,8 @@ public final class SessionLyrics {
         token = controller.getSessionToken();
         source = controller.getPackageName();
         long now = SystemClock.elapsedRealtime();
-        if (!active(controller.getPlaybackState())) {
+        PlaybackState playback = controller.getPlaybackState();
+        if (!active(playback)) {
             if (pausedAt < 0) pausedAt = now;
         } else if (pausedAt >= 0) {
             pausedTotal += now - pausedAt;
@@ -76,6 +81,18 @@ public final class SessionLyrics {
         if (title == null || title.isEmpty()) title = m.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
         String artist = m.getString(MediaMetadata.METADATA_KEY_ARTIST);
         if (artist == null || artist.isEmpty()) artist = m.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+        if ("com.android.bluetooth".equals(source)) {
+            String label = artist == null || artist.isEmpty() ? subtitle(m) : artist;
+            live = bluetooth.update(title, label, m.getLong(MediaMetadata.METADATA_KEY_DURATION),
+                    playback == null ? -1 : playback.getPosition(), clock(now));
+            if (!live.text.isEmpty()) {
+                decoder.update(source, label, "", "", "", clock(now));
+                return;
+            }
+        } else {
+            bluetooth.reset();
+            live = LyricTimeline.Frame.EMPTY;
+        }
         decoder.update(source, title, subtitle(m), artist,
                 m.getString(MediaMetadata.METADATA_KEY_ALBUM), clock(now));
     }
@@ -83,5 +100,7 @@ public final class SessionLyrics {
     public String source() { return source; }
     public String title() { return decoder.title(); }
     public String artist() { return decoder.artist(); }
-    public LyricTimeline.Frame frame() { return decoder.at(clock(SystemClock.elapsedRealtime())); }
+    public LyricTimeline.Frame frame() {
+        return live.text.isEmpty() ? decoder.at(clock(SystemClock.elapsedRealtime())) : live;
+    }
 }

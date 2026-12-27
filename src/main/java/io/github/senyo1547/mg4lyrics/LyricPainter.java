@@ -34,4 +34,24 @@ public final class LyricPainter {
             canvas.restoreToCount(saved);
         }
     }
+
+    /** The baseline argument belongs to the middle row. Missing neighbours stay blank. */
+    public void drawThree(Canvas canvas, LyricTimeline.Frame frame, float left,
+                          float baseline, float available, float textSize) {
+        if (available <= 0 || textSize <= 0) return;
+        float gap = textSize * 1.5f;
+        int saved = canvas.save();
+        try {
+            canvas.clipRect(left, baseline - 2.6f * textSize, left + available, baseline + 2 * textSize);
+            paint.setColor(0x80FFFFFF);
+            paint.setTextSize(textSize * .85f);
+            canvas.drawText(frame.previous, left, baseline - gap, paint);
+            canvas.drawText(frame.next, left, baseline + gap, paint);
+            paint.setFakeBoldText(true);
+            draw(canvas, frame, left, baseline, available, textSize);
+        } finally {
+            paint.setFakeBoldText(false);
+            canvas.restoreToCount(saved);
+        }
+    }
 }
